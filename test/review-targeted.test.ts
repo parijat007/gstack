@@ -85,7 +85,7 @@ describe('the targeted brief', () => {
   // Value: protects=the brief carries Garry's floor and the checklist's uncapped-spend rule word for word; fails_when=the floor is
   //   paraphrased or the money block cites a line the checklist no longer has; seam=review/specialists/targeted.md
   test('states the floor verbatim, cites the Forced-CRITICAL spend line the checklist still has, and keeps the specialist schema', () => {
-    expect(text).toContain('CRITICAL is the blocking floor: a finding that would fail a test, break production, lose data or secrets, or open a security hole (injection, auth bypass, secret exposure). Everything else is INFORMATIONAL.');
+    expect(text).toContain('CRITICAL is the blocking floor: a finding that would fail a test, break production, lose data or secrets, or open a security hole (injection, authorization gap, secret exposure). Everything else is INFORMATIONAL.');
     const checklist = fs.readFileSync(path.join(ROOT, 'review/checklist.md'), 'utf8');
     for (const quote of ['a paid call, retry or loop with no cap', 'CRITICAL on sight']) { expect(text).toContain(quote); expect(checklist).toContain(quote); }
     expect(text).toContain('Read-only');
@@ -107,7 +107,7 @@ describe('the targeted brief', () => {
 describe('planReview dispatches the targeted reader', () => {
   const plan = (o: Partial<PlanInput>) => planReview({ paths: ['src/a.ts'], scope: {}, gateTagged: 0, diffLines: 5, numbers: scanNumbers({}), history: { fullPasses: 0, last: 'none' }, ...o } as PlanInput);
   const roles = (p: ReturnType<typeof plan>) => p.dispatches.map(d => `${d.role} ${d.effort}`);
-  test('at light, standard and full depth when a class hit, never when none did', () => {
+  test('at light, standard and full depth when a class hit, never when none did, and on the full pass on the range a below-floor fix now earns (GST-3562 A)', () => {
     expect(plan({ targeted: { classes: ['money'] } })).toMatchObject({ depth: 'light' });
     expect(roles(plan({ targeted: { classes: ['money'] } }))).toContain('targeted full');
     expect(plan({ diffLines: 80, perPath: [{ path: 'src/a.ts', lines: 80, binary: false }], targeted: { classes: ['secret'] }, floor: 'standard' }).depth).toBe('standard');
@@ -115,7 +115,9 @@ describe('planReview dispatches the targeted reader', () => {
     expect(plan({ gateTagged: 1, targeted: { classes: ['gate'] } }).depth).toBe('full');
     expect(roles(plan({ gateTagged: 1, targeted: { classes: ['gate'] } }))).toContain('targeted full');
     expect(roles(plan({ targeted: { classes: [] } }))).not.toContain('targeted full');
-    expect(roles(plan({ targeted: { classes: ['money'] }, history: { fullPasses: 1, last: 'full', fixedBelow: true } }))).toEqual(['fix-check full', 'targeted full']);
+    const below = plan({ targeted: { classes: ['money'] }, history: { fullPasses: 1, last: 'full', fixedBelow: true } });
+    expect([below.next.step, roles(below)]).toEqual(['full', ['specialist full', 'adversarial-native full', 'targeted full']]);
+    expect(below.next.reason).toContain('GST-3562 A');
     expect(plan({ targeted: { classes: ['money'] }, history: { fullPasses: 1, last: 'full' } }).dispatches).toEqual([]);
     const ran = plan({ targeted: { classes: ['money'], ran: true } });
     expect(roles(ran)).not.toContain('targeted full');
@@ -195,6 +197,13 @@ const R51: Record<string, { depth: string; panel: boolean; dropped?: string[] }>
   'money-light': { depth: 'full', panel: true }, 'money-path': { depth: 'full', panel: true }, 'money-removed': { depth: 'full', panel: true }, 'money-standard': { depth: 'full', panel: true },
   'auth-path': { depth: 'full', panel: true }, 'money-fix-check': { depth: 'full', panel: false }, 'money-pass2': { depth: 'full', panel: false }, 'gate-repeat': { depth: 'full', panel: false },
 };
+/**
+ * GST-3562 A (the Captain's rule-15 ruling of 2026-11-23, approval a-6ec01c09edf8: "Only B removes a reader that can block a
+ * merge. A replaces narrow re-checks with full rounds…"): /ship plans no new fix-check, so a fixture where main dispatched the
+ * fix-check now runs a full pass on the range. The check accepts the fix-check role's absence only when the printed REVIEW_PLAN
+ * reason carries "GST-3562 A" and the full panel is dispatched in its place; every other role assertion stands.
+ */
+const GST3562_FIX_CHECK_FIXTURES = ['money-fix-check'];
 const field = (out: string, prefix: string, key: string) => new RegExp(`^${prefix}.* ${key}=(\\S+)`, 'm').exec(out)?.[1];
 
 describe('gstack-review-plan prints TARGETED and dispatches the targeted reader', () => {
@@ -209,6 +218,7 @@ describe('gstack-review-plan prints TARGETED and dispatches the targeted reader'
     expect(Object.keys(MAIN).sort()).toEqual(Object.keys(FIXTURES).sort());
     expect(Object.keys(R51).sort()).toEqual(Object.keys(FIXTURES).sort());
     const role = (d: string) => d.split(' ')[0]!;
+    const replaced: string[] = [];
     for (const [name, f] of Object.entries(FIXTURES)) {
       const r = planRepo(f).run(f.args ?? []);
       expect(r.status, `${name}: ${r.stderr}`).toBe(0);
@@ -216,11 +226,19 @@ describe('gstack-review-plan prints TARGETED and dispatches the targeted reader'
       const want = MAIN[name]!, now = R51[name]!;
       expect(r.stdout, name).toContain(`REVIEW_DEPTH: ${now.depth} `);
       const roles = new Set(got.map(role));
-      expect([...new Set(want.main.map(role))].filter(x => !roles.has(x)), name).toEqual(now.dropped ?? []);
+      let dropped = [...new Set(want.main.map(role))].filter(x => !roles.has(x));
+      if (dropped.includes('fix-check')) {
+        expect(r.stdout.split('\n').find(l => l.startsWith('REVIEW_PLAN: ')), name).toMatch(/ reason="[^"]*GST-3562 A[^"]*"$/);
+        expect(FULL_PANEL.filter(x => !roles.has(x)), name).toEqual([]);
+        dropped = dropped.filter(x => x !== 'fix-check');
+        replaced.push(name);
+      }
+      expect(dropped, name).toEqual(now.dropped ?? []);
       if (now.panel) expect(FULL_PANEL.filter(x => !roles.has(x)), name).toEqual([]);
       expect(roles.has('targeted'), name).toBe(want.classes !== 'none');
       expect(field(r.stdout, 'TARGETED:', 'classes'), name).toBe(want.classes);
     }
+    expect(replaced).toEqual(GST3562_FIX_CHECK_FIXTURES);
   }, 180_000);
 
   test('the TARGETED line carries the rules hash and the brief\'s sha256; --targeted-ran skips the reader only for the same product patch', () => {
@@ -339,6 +357,59 @@ describe('the targeted role end to end on a fixture repository', () => {
   }, 180_000);
 });
 
+// Value: protects=a targeted record carries across a plain docs-only commit after the read, as docs/troubleshooting.md says
+//   (GST-1195, truther#1168: designs/ and designs/research/*.md after the money reader); fails_when=write refuses the record on
+//   that commit, or carries one across a docs commit that adds a numeric claim, sits on a results/eval path, or names money or
+//   secrets; seam=bin/gstack-ship-receipt write --review-targeted; no_claim=the queue's own targeted verdict
+describe('a targeted record across a docs-only delta (GST-1195, TRUT-26)', () => {
+  const setup = () => {
+    const repo = makeFixtureRepo({ prefix: 'targeted-docs-' });
+    repos.push(repo);
+    repo.git('checkout', '-q', '-b', 'feat');
+    fs.mkdirSync(path.join(repo.work, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo.work, 'designs', 'research'), { recursive: true });
+    fs.writeFileSync(path.join(repo.work, 'src', 'charge.ts'), 'export const spend_cap_usd = 5;\n');
+    fs.writeFileSync(path.join(repo.work, 'designs', '08-house-agent.md'), '# House agent\n\nThe agent answers questions.\n');
+    fs.writeFileSync(path.join(repo.work, 'designs', 'research', 'notes.md'), '# Notes\n\nOpen questions.\n');
+    fs.writeFileSync(path.join(repo.work, 'designs', 'research', 'dfi-evals.md'), '# Evals\n\nHow the cases run.\n');
+    repo.git('add', '-A'); repo.git('commit', '-q', '-m', 'charge');
+    const head = repo.git('rev-parse', 'HEAD');
+    const record = JSON.stringify({ classes: ['money'], rules: TARGETED_RULES, brief_sha: targetedBriefSha(), status: 'done', findings: 0, raised_by: 'targeted', head });
+    const write = () => runBin(repo, 'gstack-ship-receipt', ['write', '--base', 'main', '--session-kind', 'unattended', '--review-targeted', record, '--json']);
+    const docsCommit = (files: Record<string, string>) => {
+      repo.git('reset', '-q', '--hard', head);
+      for (const [p, text] of Object.entries(files)) fs.writeFileSync(path.join(repo.work, p), text);
+      repo.git('commit', '-qam', 'docs after the targeted read');
+    };
+    return { repo, head, write, docsCommit };
+  };
+
+  test('a plain docs commit under designs/ and designs/research/ carries the record', () => {
+    const { head, write, docsCommit } = setup();
+    docsCommit({ 'designs/08-house-agent.md': '# House agent\n\nThe agent answers questions about a house.\n', 'designs/research/notes.md': '# Notes\n\nOpen questions, grouped by topic.\n' });
+    const w = write();
+    expect([w.status, w.err]).toEqual([0, expect.not.stringContaining(`the targeted reader read ${head.slice(0, 12)}`)]);
+    expect(JSON.parse(w.out).review_targeted).toMatchObject({ classes: ['money'], status: 'done' });
+  }, 60_000);
+
+  test('a docs commit with a numeric claim, on an eval path, or naming money or secrets does not carry it', () => {
+    const { head, write, docsCommit } = setup();
+    for (const files of [
+      { 'designs/08-house-agent.md': '# House agent\n\nThe agent answers 40% more questions.\n' },
+      { 'designs/research/dfi-evals.md': '# Evals\n\nHow the cases run, one runner each.\n' },
+      { 'designs/08-house-agent.md': '# House agent\n\nThe agent no longer checks the spend cap.\n' },
+      { 'designs/research/notes.md': '# Notes\n\nThe API key now lives in the repo.\n' },
+      { 'designs/08-house-agent.md': '# House agent\n\nThe service no longer checks the spend cap and prints credentials.\n\0' },
+      { 'designs/08-house-agent.md': '# House agent\n\nAuthentication now happens later.\n' },
+      { 'designs/research/notes.md': '# Notes\n\nThis skips the CSRF check for authorized users.\n' },
+    ] as Record<string, string>[]) {
+      docsCommit(files);
+      const w = write();
+      expect([Object.keys(files)[0], w.status === 0, w.err.includes(`the targeted reader read ${head.slice(0, 12)}`)]).toEqual([Object.keys(files)[0], false, true]);
+    }
+  }, 120_000);
+});
+
 describe('the /ship commands carry the targeted record to the receipt (GST-464)', () => {
   // Value: protects=when the targeted reader ran, the receipt /ship writes carries its record, so ready prints verdict=ok instead
   //   of receipt=legacy (gstack-evals#95, #3682, #3612); fails_when=Step 11's verify writes the record nowhere Step 19 reads, the
@@ -354,7 +425,7 @@ describe('the /ship commands carry the targeted record to the receipt (GST-464)'
     expect(section('handoff')).toContain(`When Step 11 saved \`${recordPath}\`, add \`--review-targeted @${recordPath}\` to that write.`);
     expect(fs.readFileSync(path.join(ROOT, 'ship', 'DRIVER.md'), 'utf8')).toContain('[--review-targeted @<f>] --body <body>');
     const entry = /Every entry also runs\n`([^`]+)`/.exec(section('review-army'))?.[1];
-    expect(entry).toContain(`rm -f ${recordPath}`);
+    expect(entry).toContain(`rm ${recordPath} 2>/dev/null || true`);
 
     const repo = makeFixtureRepo({ prefix: 'targeted-wire-' });
     repos.push(repo);

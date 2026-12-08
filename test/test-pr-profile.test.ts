@@ -101,8 +101,12 @@ describe('fast PR coverage policy', () => {
   });
 
   test('docs, free tests and touchfile-map edits do not accidentally spend on the full gate', () => {
-    for (const file of ['README.md', 'docs/testing.md', 'VERSION', 'AGENTS.md', 'CLAUDE.md', 'agents-digest/gstack-AGENTS.md', 'test/new-parser.test.ts', 'test/helpers/touchfiles-data.ts']) {
+    for (const file of ['README.md', 'docs/testing.md', 'crew/docs/captain.md', 'crew/docs/recommended-harness.md', '.gstack/ci-audit.json', 'VERSION', 'AGENTS.md', 'CLAUDE.md', 'agents-digest/gstack-AGENTS.md', 'test/new-parser.test.ts', 'test/helpers/touchfiles-data.ts']) {
       expect(select({ changedFiles: [file], selectedE2E: [], selectedJudges: [] }).mode).toBe('pr');
+    }
+    // Negative control: crew/docs/** exemption never waives crew runtime code or crew/README.md.
+    for (const file of ['crew/lib/unmapped-tool.ts', 'crew/README.md']) {
+      expect(select({ changedFiles: [file], selectedE2E: [], selectedJudges: [] }).mode).toBe('full-fallback');
     }
   });
 
@@ -149,6 +153,27 @@ describe('fast PR coverage policy', () => {
     const result = select({ changedFiles: ['new-skill/SKILL.md.tmpl'] });
     expect(result.mode).toBe('full-fallback');
     expect(result.needsFullValidation).toBe(true);
+  });
+
+  test('a prompt file the diff deletes needs no prompt validation; without the head tree it still does (GST-1717)', () => {
+    const deleted = selectPrProfile({ selectedE2E: [], selectedJudges: [], changedFiles: ['retired-skill/SKILL.md'] });
+    expect([deleted.missingCoverage, deleted.needsFullValidation]).toEqual([[], false]);
+    const blind = selectPrProfile({ selectedE2E: [], selectedJudges: [], changedFiles: ['retired-skill/SKILL.md'], derived: null });
+    expect([blind.missingCoverage, blind.needsFullValidation]).toEqual([['retired-skill/SKILL.md'], true]);
+  });
+
+  test('an untracked prompt file on disk still needs prompt validation (GST-1717)', () => {
+    const root = path.resolve(import.meta.dir, '..');
+    fs.mkdirSync(path.join(root, '.context'), { recursive: true });
+    const dir = fs.mkdtempSync(path.join(root, '.context', 'pr-profile-untracked-'));
+    try {
+      fs.writeFileSync(path.join(dir, 'SKILL.md'), '# new skill\n');
+      const file = path.relative(root, path.join(dir, 'SKILL.md')).split(path.sep).join('/');
+      const result = selectPrProfile({ selectedE2E: [], selectedJudges: [], changedFiles: [file] });
+      expect([result.missingCoverage, result.needsFullValidation]).toEqual([[file], true]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('a selected judge alone can cover a changed prompt with broad behavioral work deferred', () => {
@@ -233,6 +258,13 @@ describe('fast PR coverage policy', () => {
     expect(prLines).toContain('- Selected: 1 E2E case(s), 1 judge(s); 2 deferred');
     expect(prLines).not.toContain('Reused:');
     expect(prLines).not.toContain('Full gate restored');
+  });
+
+  test('the design lint app profile and build receipt fixtures are free fixtures, so editing them never restores the full gate', () => {
+    const changedFiles = ['test/fixtures/ui-spacing/replica.html', 'test/fixtures/ui-spacing/preview/index.html', 'test/fixtures/ui-spacing/preview/fixtures/lastowner.json'];
+    const result = selectPrProfile({ selectedE2E: [], selectedJudges: [], changedFiles, screenPolicy: 'narrow' });
+    expect(result.unknownFiles).toEqual([]);
+    expect(result.mode).not.toBe('full-fallback');
   });
 
   test('DX-11: an edited paid test file selects its own name-addressable gate cases outside the profile', () => {
